@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Local Meeting Recorder</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <main>
+    <header>
+      <h1>Local Meeting Recorder</h1>
+      <div id="status-bar" class="status-bar">
+        <span class="dot" id="lm-dot"></span>
+        <span id="lm-status">Checking LM Studio…</span>
+        <span class="sep">·</span>
+        <span id="whisper-status">Whisper: —</span>
+      </div>
+    </header>
+
+    <section class="card record-card">
+      <div class="controls">
+        <button id="btn-start" class="primary">● Start Recording</button>
+        <button id="btn-stop" disabled>■ Stop &amp; Summarize</button>
+        <div class="lang-picker">
+          <label for="lang-select">Language</label>
+          <select id="lang-select"></select>
+        </div>
+      </div>
+      <div id="lang-note" class="lang-note" hidden></div>
+      <div class="meta">
+        <div class="timer" id="timer">00:00</div>
+        <div class="meta-right">
+          <div>Chunks sent: <strong id="chunk-count">0</strong></div>
+          <div>Pending transcription: <strong id="pending-count">0</strong></div>
+          <div>Detected: <strong id="detected-lang">—</strong></div>
+        </div>
+      </div>
+      <div class="level-wrap"><div id="level" class="level"></div></div>
+    </section>
+
+    <section class="card" id="transcript-card">
+      <div class="card-head">
+        <h2>Live Transcript</h2>
+        <a id="dl-transcript" href="#" hidden>Download .txt</a>
+      </div>
+      <div id="transcript" class="transcript"></div>
+    </section>
+
+    <section class="card" id="summary-card" hidden>
+      <div class="card-head">
+        <h2 id="summary-heading">Meeting Brief</h2>
+        <a id="dl-summary" href="#" hidden>Download .md</a>
+      </div>
+      <div id="summary" class="summary"></div>
+    </section>
+
+    <section class="card" id="past-card">
+      <div class="card-head">
+        <h2>Past Meetings</h2>
+        <a href="#" id="refresh-past">Refresh</a>
+      </div>
+      <div id="past-empty" class="past-empty">No saved meetings yet — finish a recording to see it here.</div>
+      <ul id="past-list" class="past-list"></ul>
+    </section>
+
+    <footer>
+      <small>
+        Audio is processed on this machine. Summaries go to your local
+        LM Studio server only.
+      </small>
+    </footer>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
