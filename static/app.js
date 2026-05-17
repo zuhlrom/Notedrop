@@ -30,13 +30,35 @@ const wsStatus = $("whisper-status");
 const levelEl  = $("level");
 const langSel  = $("lang-select");
 const langNote = $("lang-note");
+const sourceSel = $("source-select");
+const sourceNote = $("source-note");
+const deviceSel = $("device-select");
+const deviceWrap = $("device-picker-wrap");
+const btnRefreshDevices = $("btn-refresh-devices");
 const sumHead  = $("summary-heading");
+const sumStatusEl = $("summary-status");
+const sumStatusLabel = $("summary-status-label");
+const sumStatusSub = $("summary-status-sub");
+const progressFill = $("progress-fill");
+const sumErrorEl = $("summary-error");
+const sumErrorMsg = $("summary-error-msg");
+const btnRetrySummary = $("btn-retry-summary");
 const pastCard = $("past-card");
 const pastList = $("past-list");
 const pastEmpty = $("past-empty");
 const refreshPast = $("refresh-past");
 
-let stream = null;
+// Audio state.
+//   recordingStream  : the stream actually fed to MediaRecorder
+//   micStream        : raw mic stream (only set when source is mic or mix)
+//   sysStream        : raw system/tab stream (only set when source is system or mix)
+//   mixCtx / mixDest : Web Audio nodes used to mix mic + system together
+let recordingStream = null;
+let micStream = null;
+let sysStream = null;
+let mixCtx = null;
+let mixDest = null;
+
 let audioCtx = null;
 let analyser = null;
 let levelRAF = null;
@@ -96,6 +118,161 @@ langSel.addEventListener("change", () => {
 });
 
 loadLanguages();
+
+// ---------- Audio source / device picker ----------
+
+const SOURCE_NOTES = {
+  mic: "",
+  system: "Picks up the meeting (and your speakers). When the share picker appears, choose the meeting's browser tab and check 'Share tab audio'. For desktop apps like Teams Desktop, install a virtual audio device (e.g. BlackHole) and use the Microphone source instead, selecting the virtual device.",
+  mix: "Records your microphone AND the meeting audio. When the share picker appears, choose the meeting's browser tab and check 'Share tab audio'. For desktop apps like Teams Desktop you'll need a virtual audio device (e.g. BlackHole) — use the Microphone source instead and select the virtual device.",
+};
+
+function updateSourceNote() {
+  const note = SOURCE_NOTES[sourceSel.value] || "";
+  if (note) { sourceNote.hidden = false; sourceNote.textContent = note; }
+  else { sourceNote.hidden = true; sourceNote.textContent = ""; }
+  // Device picker is only meaningful when the mic is involved.
+  const usesMic = sourceSel.value === "mic" || sourceSel.value === "mix";
+  deviceWrap.style.display = usesMic ? "" : "none";
+}
+
+sourceSel.addEventListener("change", () => {
+  localStorage.setItem("mr.source", sourceSel.value);
+  updateSourceNote();
+});
+deviceSel.addEventListener("change", () => {
+  localStorage.setItem("mr.deviceId", deviceSel.value);
+});
+
+async function refreshAudioDevices() {
+  try {
+    const devs = await navigator.mediaDevices.enumerateDevices();
+    const inputs = devs.filter(d => d.kind === "audioinput");
+    const saved = localStorage.getItem("mr.deviceId") || "";
+    deviceSel.innerHTML = "";
+    const def = document.createElement("option");
+    def.value = ""; def.textContent = "Default microphone";
+    deviceSel.appendChild(def);
+    for (const d of inputs) {
+      const opt = document.createElement("option");
+      opt.value = d.deviceId;
+      opt.textContent = d.label || `Microphone ${deviceSel.length}`;
+      deviceSel.appendChild(opt);
+    }
+    if ([...deviceSel.options].some(o => o.value === saved)) {
+      deviceSel.value = saved;
+    }
+  } catch (e) {
+    console.warn("enumerateDevices failed", e);
+  }
+}
+
+btnRefreshDevices.addEventListener("click", async (e) => {
+  e.preventDefault();
+  // Briefly request mic permission so device labels become visible.
+  try {
+    const tmp = await navigator.mediaDevices.getUserMedia({ audio: true });
+    tmp.getTracks().forEach(t => t.stop());
+  } catch (_) {}
+  refreshAudioDevices();
+});
+
+navigator.mediaDevices?.addEventListener?.("devicechange", refreshAudioDevices);
+
+// Restore last picks.
+const savedSource = localStorage.getItem("mr.source");
+if (savedSource && [...sourceSel.options].some(o => o.value === savedSource)) {
+  sourceSel.value = savedSource;
+}
+updateSourceNote();
+refreshAudioDevices();
+
+// ---------- Stream acquisition ----------
+
+async function getMicStream(deviceId) {
+  // Important: NO sampleRate / channelCount constraints. Pinning these on
+  // macOS Chrome takes the input device into an exclusive configuration
+  // that prevents Teams/Zoom/etc. from also using the microphone.
+  const constraints = {
+    audio: {
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true,
+      ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
+    },
+  };
+  return await navigator.mediaDevices.getUserMedia(constraints);
+}
+
+async function getSystemStream() {
+  if (!navigator.mediaDevices.getDisplayMedia) {
+    throw new Error("Your browser doesn't support capturing system / tab audio. Use Chrome or Edge.");
+  }
+  // We must request video to get the share-picker; we discard it after.
+  const stream = await navigator.mediaDevices.getDisplayMedia({
+    video: { displaySurface: "browser" },
+    // Explicitly disable browser AEC/AGC on the meeting audio — we want it pristine.
+    audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+    // Ask the picker to surface tab audio prominently in Chrome.
+    selfBrowserSurface: "include",
+    systemAudio: "include",
+  });
+  if (stream.getAudioTracks().length === 0) {
+    stream.getTracks().forEach(t => t.stop());
+    throw new Error(
+      "No audio was shared. Re-pick the source and check 'Share tab audio' " +
+      "(only browser tabs can share audio on macOS)."
+    );
+  }
+  // We don't need the screen capture itself — drop the video track to stop
+  // any unnecessary CPU/GPU work and the on-screen "sharing" indicator video.
+  stream.getVideoTracks().forEach(t => { t.stop(); stream.removeTrack(t); });
+  return stream;
+}
+
+async function acquireRecordingStream(source, deviceId) {
+  if (source === "mic") {
+    micStream = await getMicStream(deviceId);
+    return micStream;
+  }
+  if (source === "system") {
+    sysStream = await getSystemStream();
+    return new MediaStream(sysStream.getAudioTracks());
+  }
+  if (source === "mix") {
+    // Acquire system audio FIRST so the share-picker isn't covered by the
+    // mic-permission prompt and the user sees both prompts in order.
+    sysStream = await getSystemStream();
+    micStream = await getMicStream(deviceId);
+
+    mixCtx = new (window.AudioContext || window.webkitAudioContext)();
+    mixDest = mixCtx.createMediaStreamDestination();
+    const micGain = mixCtx.createGain(); micGain.gain.value = 1.0;
+    const sysGain = mixCtx.createGain(); sysGain.gain.value = 1.0;
+    mixCtx.createMediaStreamSource(micStream).connect(micGain).connect(mixDest);
+    mixCtx.createMediaStreamSource(new MediaStream(sysStream.getAudioTracks()))
+          .connect(sysGain).connect(mixDest);
+    return mixDest.stream;
+  }
+  throw new Error("Unknown source: " + source);
+}
+
+function teardownAudio() {
+  if (recordingStream) {
+    try { recordingStream.getTracks().forEach(t => t.stop()); } catch (_) {}
+  }
+  if (micStream) {
+    try { micStream.getTracks().forEach(t => t.stop()); } catch (_) {}
+  }
+  if (sysStream) {
+    try { sysStream.getTracks().forEach(t => t.stop()); } catch (_) {}
+  }
+  if (mixCtx) {
+    try { mixCtx.close(); } catch (_) {}
+  }
+  recordingStream = null; micStream = null; sysStream = null;
+  mixCtx = null; mixDest = null;
+}
 
 // ---------- Health ----------
 
@@ -165,7 +342,7 @@ function stopTimer() {
 
 function startLevelMeter() {
   audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-  const src = audioCtx.createMediaStreamSource(stream);
+  const src = audioCtx.createMediaStreamSource(recordingStream);
   analyser = audioCtx.createAnalyser();
   analyser.fftSize = 1024;
   src.connect(analyser);
@@ -212,7 +389,7 @@ async function uploadChunk(blob, offsetSeconds) {
 
 function makeRecorder(mime) {
   const parts = [];
-  const mr = new MediaRecorder(stream, mime ? { mimeType: mime, audioBitsPerSecond: 64_000 } : undefined);
+  const mr = new MediaRecorder(recordingStream, mime ? { mimeType: mime, audioBitsPerSecond: 64_000 } : undefined);
   mr.ondataavailable = (e) => {
     if (e.data && e.data.size > 0) parts.push(e.data);
   };
@@ -231,19 +408,21 @@ async function startRecording() {
   if (isRecording) return;
   btnStart.disabled = true;
   try {
-    stream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true,
-        channelCount: 1,
-        sampleRate: 16000,
-      },
-    });
+    recordingStream = await acquireRecordingStream(sourceSel.value, deviceSel.value || undefined);
   } catch (e) {
-    alert("Microphone permission required: " + e.message);
+    teardownAudio();
+    alert("Could not start audio capture:\n\n" + (e.message || e));
     btnStart.disabled = false;
     return;
+  }
+  // Some screen-share UIs let the user click "Stop sharing" mid-meeting; if
+  // that happens we want the recorder to fall back gracefully.
+  if (sysStream) {
+    sysStream.getAudioTracks().forEach(t => {
+      t.addEventListener("ended", () => {
+        if (isRecording) console.warn("System audio share was stopped externally.");
+      });
+    });
   }
 
   const mime = pickMime();
@@ -257,12 +436,15 @@ async function startRecording() {
   timeOffset = 0;
   trEl.textContent = "";
   sumCard.hidden = true;
+  hideSummaryStatus();
   dlT.hidden = true;
   dlS.hidden = true;
   chunkEl.textContent = "0";
   pendEl.textContent = "0";
   detEl.textContent = (j.language?.display) || "—";
   langSel.disabled = true;
+  lastSummaryStatus = "idle";
+  activeMeetingId = null;
 
   startLevelMeter();
   startTimer();
@@ -272,6 +454,9 @@ async function startRecording() {
   btnStart.textContent = "● Recording…";
   btnStop.disabled = false;
   pastCard.classList.add("locked");
+  sourceSel.disabled = true;
+  deviceSel.disabled = true;
+  btnRefreshDevices.disabled = true;
 
   const cycle = () => {
     segmentStart = performance.now();
@@ -301,46 +486,40 @@ async function stopRecording() {
   clearTimeout(restartTimer);
   restartTimer = null;
 
-  // Flush the in-flight recorder.
   await new Promise((resolve) => {
     if (!mediaRecorder || mediaRecorder.state === "inactive") return resolve();
     stopResolver = resolve;
     mediaRecorder.stop();
   });
 
-  // Stop the mic
-  if (stream) stream.getTracks().forEach(t => t.stop());
-  stream = null;
+  teardownAudio();
   stopLevelMeter();
   stopTimer();
   langSel.disabled = false;
+  sourceSel.disabled = false;
+  deviceSel.disabled = false;
+  btnRefreshDevices.disabled = false;
   pastCard.classList.remove("locked");
 
-  // Drain transcription queue + run summary
-  trEl.textContent += "\n\n[Finalizing transcription & summary…]";
+  // Show the summary card immediately with a "preparing…" status so the
+  // user sees something is happening even before LM Studio responds.
+  showSummaryStatus("Finalizing transcription…", "");
   await pollSession();
 
+  // Kick off summarization on the backend and let the poller drive the UI.
   try {
     const r = await fetch(`/sessions/${sessionId}/finalize`, { method: "POST" });
     if (!r.ok) {
       const msg = await r.text();
-      trEl.textContent += "\n\n[Error: " + msg + "]";
+      showSummaryError(`Server returned ${r.status}: ${msg}`);
       btnStart.disabled = false;
       return;
     }
-    const j = await r.json();
-    renderSummary(j.summary.markdown, j.meta?.title);
-    dlT.href = `/meetings/${sessionId}/transcript.txt`;
-    dlT.hidden = false;
-    dlS.href = `/meetings/${sessionId}/summary.md`;
-    dlS.hidden = false;
-    loadPastMeetings(sessionId);
+    showSummaryStatus("Generating summary…", "Sending transcript to LM Studio");
+    btnStart.disabled = false;
+    // pollInterval is still running and will update us as status changes.
   } catch (e) {
-    trEl.textContent += "\n\n[Error contacting server: " + e.message + "]";
-  } finally {
-    clearInterval(pollInterval);
-    pollInterval = null;
-    await pollSession();
+    showSummaryError("Could not reach the local server: " + e.message);
     btnStart.disabled = false;
   }
 }
@@ -366,8 +545,107 @@ async function pollSession() {
       trEl.textContent = j.transcript_text;
       trEl.scrollTop = trEl.scrollHeight;
     }
+    handleSummaryStatus(j);
   } catch (_) {}
 }
+
+// ---------- Summary status UI ----------
+
+function showSummaryStatus(label, sub) {
+  sumCard.hidden = false;
+  sumStatusEl.hidden = false;
+  sumErrorEl.hidden = true;
+  sumEl.innerHTML = "";
+  sumStatusLabel.textContent = label || "Generating summary…";
+  sumStatusSub.textContent = sub || "";
+  sumHead.textContent = "Meeting Brief";
+}
+
+function setSummaryProgress(step, total, label) {
+  sumStatusLabel.textContent = label || "Generating summary…";
+  if (total > 0) {
+    const pct = Math.max(2, Math.min(100, (step / total) * 100));
+    progressFill.style.width = pct.toFixed(1) + "%";
+    sumStatusSub.textContent = `Step ${step} of ${total}`;
+  } else {
+    progressFill.style.width = "8%";
+    sumStatusSub.textContent = "";
+  }
+}
+
+function showSummaryError(msg) {
+  sumCard.hidden = false;
+  sumStatusEl.hidden = true;
+  sumErrorEl.hidden = false;
+  sumErrorMsg.textContent = msg || "Unknown error.";
+  sumEl.innerHTML = "";
+  sumHead.textContent = "Meeting Brief";
+}
+
+function hideSummaryStatus() {
+  sumStatusEl.hidden = true;
+  sumErrorEl.hidden = true;
+}
+
+let lastSummaryStatus = "idle";
+
+function handleSummaryStatus(sessionJson) {
+  const s = sessionJson.summarization;
+  if (!s) return;
+
+  if (s.status === "running") {
+    showSummaryStatus("Generating summary…", "");
+    setSummaryProgress(s.step || 0, s.total || 0, s.label || "Working…");
+    lastSummaryStatus = "running";
+    return;
+  }
+
+  if (s.status === "error") {
+    showSummaryError(s.error || "LM Studio error.");
+    lastSummaryStatus = "error";
+    // Stop polling once we have a terminal state.
+    if (pollInterval) { clearInterval(pollInterval); pollInterval = null; }
+    return;
+  }
+
+  if (s.status === "done" && sessionJson.summary) {
+    hideSummaryStatus();
+    renderSummary(sessionJson.summary.markdown, extractTitle(sessionJson.summary.markdown));
+    dlT.href = `/meetings/${sessionId}/transcript.txt`;
+    dlT.hidden = false;
+    dlS.href = `/meetings/${sessionId}/summary.md`;
+    dlS.hidden = false;
+    if (lastSummaryStatus !== "done") {
+      loadPastMeetings(sessionId);
+    }
+    lastSummaryStatus = "done";
+    if (pollInterval) { clearInterval(pollInterval); pollInterval = null; }
+  }
+}
+
+function extractTitle(md) {
+  for (const line of (md || "").split("\n")) {
+    const t = line.trim();
+    if (t.startsWith("# ")) return t.slice(2).trim();
+  }
+  return "Meeting Brief";
+}
+
+btnRetrySummary.addEventListener("click", async () => {
+  if (!sessionId) return;
+  showSummaryStatus("Retrying summary…", "Sending transcript to LM Studio");
+  try {
+    const r = await fetch(`/sessions/${sessionId}/summarize/retry`, { method: "POST" });
+    if (!r.ok) {
+      showSummaryError(`Server returned ${r.status}: ${await r.text()}`);
+      return;
+    }
+    // Restart the poller.
+    if (!pollInterval) pollInterval = setInterval(pollSession, POLL_MS);
+  } catch (e) {
+    showSummaryError("Could not reach the local server: " + e.message);
+  }
+});
 
 // ---------- Summary rendering ----------
 
@@ -512,16 +790,51 @@ function renderPastList(meetings, highlightId) {
 
     const actions = document.createElement("div");
     actions.className = "past-actions";
-    const dlSum = document.createElement("a");
-    dlSum.href = `/meetings/${m.id}/summary.md`;
-    dlSum.textContent = "Summary";
-    dlSum.title = "Download summary (.md)";
-    dlSum.addEventListener("click", e => e.stopPropagation());
-    const dlTr = document.createElement("a");
-    dlTr.href = `/meetings/${m.id}/transcript.txt`;
-    dlTr.textContent = "Transcript";
-    dlTr.title = "Download transcript (.txt)";
-    dlTr.addEventListener("click", e => e.stopPropagation());
+
+    if (m.has_summary) {
+      const dlSum = document.createElement("a");
+      dlSum.href = `/meetings/${m.id}/summary.md`;
+      dlSum.textContent = "Summary";
+      dlSum.title = "Download summary (.md)";
+      dlSum.addEventListener("click", e => e.stopPropagation());
+      actions.appendChild(dlSum);
+    } else {
+      const gen = document.createElement("button");
+      gen.textContent = "Generate summary";
+      gen.title = "Run summarization now (LM Studio must be running)";
+      gen.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        gen.disabled = true;
+        gen.textContent = "Generating…";
+        try {
+          const r = await fetch(`/meetings/${m.id}/summarize`, { method: "POST" });
+          if (!r.ok) {
+            alert("Failed: " + (await r.text()));
+            gen.disabled = false;
+            gen.textContent = "Generate summary";
+            return;
+          }
+          openMeeting(m.id);
+          sessionId = m.id;
+          if (!pollInterval) pollInterval = setInterval(pollSession, POLL_MS);
+        } catch (err) {
+          alert("Failed: " + err.message);
+          gen.disabled = false;
+          gen.textContent = "Generate summary";
+        }
+      });
+      actions.appendChild(gen);
+    }
+
+    if (m.has_transcript) {
+      const dlTr = document.createElement("a");
+      dlTr.href = `/meetings/${m.id}/transcript.txt`;
+      dlTr.textContent = "Transcript";
+      dlTr.title = "Download transcript (.txt)";
+      dlTr.addEventListener("click", e => e.stopPropagation());
+      actions.appendChild(dlTr);
+    }
+
     const del = document.createElement("button");
     del.className = "delete";
     del.textContent = "Delete";
@@ -540,7 +853,7 @@ function renderPastList(meetings, highlightId) {
         alert("Delete failed: " + (await r.text()));
       }
     });
-    actions.append(dlSum, dlTr, del);
+    actions.appendChild(del);
 
     li.append(title, meta, actions);
     li.addEventListener("click", () => openMeeting(m.id));
@@ -549,22 +862,34 @@ function renderPastList(meetings, highlightId) {
 }
 
 async function openMeeting(id) {
-  if (isRecording) return;  // safety
+  if (isRecording) return;
   try {
     const r = await fetch(`/meetings/${id}`);
     if (!r.ok) { alert("Could not load meeting"); return; }
     const j = await r.json();
     activeMeetingId = id;
+    sessionId = id;  // so Retry-summary etc. target this meeting
 
     trEl.textContent = j.transcript || "(transcript missing)";
     trEl.scrollTop = 0;
     dlT.href = `/meetings/${id}/transcript.txt`;
     dlT.hidden = false;
-    dlS.href = `/meetings/${id}/summary.md`;
-    dlS.hidden = false;
-    renderSummary(j.summary_markdown || "_(summary missing)_", j.meta?.title);
 
-    // Highlight the active row.
+    if (j.summary_markdown && j.summary_markdown.trim()) {
+      hideSummaryStatus();
+      dlS.href = `/meetings/${id}/summary.md`;
+      dlS.hidden = false;
+      renderSummary(j.summary_markdown, j.meta?.title);
+    } else {
+      dlS.hidden = true;
+      sumCard.hidden = false;
+      hideSummaryStatus();
+      showSummaryError(
+        "This meeting was recorded but never summarized. Click Retry to " +
+        "generate the summary now (LM Studio must be running)."
+      );
+    }
+
     for (const li of pastList.children) {
       li.classList.toggle("active", li.dataset.id === id);
     }

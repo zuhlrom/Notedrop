@@ -27,6 +27,25 @@
           <select id="lang-select"></select>
         </div>
       </div>
+
+      <div class="source-row">
+        <div class="lang-picker">
+          <label for="source-select">Audio source</label>
+          <select id="source-select">
+            <option value="mic">Microphone (in-person meetings)</option>
+            <option value="system">System / browser tab (online meetings)</option>
+            <option value="mix">Microphone + system (recommended for online)</option>
+          </select>
+        </div>
+        <div class="lang-picker" id="device-picker-wrap">
+          <label for="device-select">Input device</label>
+          <select id="device-select">
+            <option value="">Default microphone</option>
+          </select>
+          <button id="btn-refresh-devices" class="ghost-btn" title="Refresh after granting microphone permission">↻</button>
+        </div>
+      </div>
+      <div id="source-note" class="lang-note" hidden></div>
       <div id="lang-note" class="lang-note" hidden></div>
       <div class="meta">
         <div class="timer" id="timer">00:00</div>
@@ -51,6 +70,23 @@
       <div class="card-head">
         <h2 id="summary-heading">Meeting Brief</h2>
         <a id="dl-summary" href="#" hidden>Download .md</a>
+      </div>
+      <div id="summary-status" class="summary-status" hidden>
+        <div class="summary-status-row">
+          <div class="spinner" aria-hidden="true"></div>
+          <div>
+            <div id="summary-status-label">Generating summary…</div>
+            <div id="summary-status-sub" class="summary-status-sub"></div>
+          </div>
+        </div>
+        <div class="progress-bar"><div id="progress-fill"></div></div>
+      </div>
+      <div id="summary-error" class="summary-error" hidden>
+        <div>
+          <strong>Summary failed.</strong>
+          <div id="summary-error-msg" class="summary-error-msg"></div>
+        </div>
+        <button id="btn-retry-summary" class="primary small">Retry</button>
       </div>
       <div id="summary" class="summary"></div>
     </section>

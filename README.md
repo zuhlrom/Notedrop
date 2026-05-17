@@ -2,6 +2,11 @@
 
 A fully-local meeting capture and summarization app.
 
+> **Notedrop — iOS companion app:** see [`ios/README.md`](ios/README.md).
+> Native SwiftUI app that records on the phone, transcribes on-device with
+> WhisperKit, and saves to iCloud Drive. Submission-ready assets live in
+> [`ios/AppStore/`](ios/AppStore/).
+
 - **Audio capture** in the browser (MediaRecorder, Opus @ 64 kbps, mono 16 kHz)
 - **Streaming local transcription** via [`faster-whisper`](https://github.com/SYSTRAN/faster-whisper)
 - **Map-reduce summarization** against your **LM Studio** local server
@@ -92,10 +97,30 @@ Open [http://127.0.0.1:8000](http://127.0.0.1:8000) in Chrome / Edge / Safari.
 
 ## Usage
 
-1. Click **● Start Recording**, allow microphone access.
-2. Talk through the meeting. Live transcript fills in as chunks are processed.
-3. Click **■ Stop & Summarize**. The app waits for any pending transcription to drain, then asks LM Studio to produce the brief.
-4. Download the `.txt` transcript or `.md` summary from the buttons in each card.
+1. Pick an **Audio source** (see next section).
+2. Click **● Start Recording**, allow the relevant permissions.
+3. Talk through the meeting. Live transcript fills in as chunks are processed.
+4. Click **■ Stop & Summarize**. The summary card opens with a live progress bar; the brief appears when LM Studio is done.
+5. Past meetings are listed at the bottom — click any to re-open its transcript and brief, or download `.txt` / `.md`.
+
+### Audio sources (record yourself, the meeting, or both)
+
+| Source | What it captures | Use when |
+|---|---|---|
+| **Microphone** | Just the picked input device | In-person meetings, dictation, or when using a virtual loopback device (BlackHole etc.) |
+| **System / browser tab** | Audio from a Chrome/Edge tab or screen share | The meeting runs in a browser tab (Teams Web, Google Meet, Zoom Web). Pick the meeting tab in the share picker and check **"Share tab audio"**. |
+| **Microphone + system** | Mixes both, in real time, via Web Audio API | The recommended setup for online meetings — captures your voice **and** the other participants. |
+
+The mic uses **shareable** constraints (no `sampleRate`/`channelCount` pinning), so Teams / Zoom / Meet can use the same microphone simultaneously. If you previously had "mic in use by another app" issues with this recorder, they're gone.
+
+### Recording desktop apps (Teams Desktop, Zoom Desktop, etc.)
+
+`getDisplayMedia` on macOS only captures **browser-tab** audio — it can't see the audio of native desktop apps. For those you need a virtual audio device:
+
+1. Install [BlackHole 2ch](https://existential.audio/blackhole/) (free).
+2. In macOS **Audio MIDI Setup**, create a **Multi-Output Device** that includes your speakers/headphones **and** BlackHole. Set it as your system output, or set it as Teams' speaker output.
+3. In this app, choose **Microphone** as the audio source and pick **BlackHole 2ch** under Input device. (Click ↻ once after granting mic permission so device labels show up.)
+4. To also record yourself, create an **Aggregate Device** combining your mic and BlackHole, and select that.
 
 Outputs are also written to `recordings/<session-id>/`:
 

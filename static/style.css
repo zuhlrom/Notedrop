@@ -131,6 +131,28 @@ h2 {
 }
 .lang-picker select:disabled { opacity: 0.5; cursor: not-allowed; }
 
+.source-row {
+  display: flex;
+  gap: 14px;
+  flex-wrap: wrap;
+  margin: 4px 0 12px;
+  padding-top: 12px;
+  border-top: 1px dashed var(--border);
+}
+.source-row .lang-picker { margin-left: 0; }
+
+.ghost-btn {
+  background: transparent;
+  border: 1px solid var(--border);
+  color: var(--muted);
+  padding: 6px 9px;
+  font-size: 12px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.ghost-btn:hover { color: var(--text); border-color: #3a4254; background: #1d2229; }
+.ghost-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+
 .lang-note {
   margin: 0 0 12px;
   padding: 8px 12px;
@@ -222,6 +244,62 @@ button.primary.recording {
   content: "Transcript will appear here as you speak…";
   color: var(--muted);
 }
+
+.summary-status {
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 14px 16px;
+  margin-bottom: 12px;
+}
+.summary-status-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+.summary-status-sub {
+  color: var(--muted);
+  font-size: 12.5px;
+  margin-top: 2px;
+}
+.spinner {
+  width: 16px; height: 16px;
+  border: 2px solid var(--border);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: spin 0.8s linear infinite;
+  flex-shrink: 0;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+.progress-bar {
+  height: 4px;
+  background: var(--border);
+  border-radius: 999px;
+  overflow: hidden;
+}
+#progress-fill {
+  height: 100%;
+  width: 0%;
+  background: linear-gradient(90deg, var(--accent), var(--accent-2));
+  transition: width 0.3s ease;
+}
+
+.summary-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  margin-bottom: 12px;
+  background: rgba(248, 113, 113, 0.08);
+  border: 1px solid rgba(248, 113, 113, 0.35);
+  border-radius: 10px;
+  color: #f8b4b4;
+}
+.summary-error strong { color: var(--bad); display: block; margin-bottom: 2px; }
+.summary-error-msg { font-size: 12.5px; color: #f8b4b4; }
+button.primary.small { padding: 6px 12px; font-size: 13px; }
 
 .summary {
   background: var(--panel-2);

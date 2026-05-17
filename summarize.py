@@ -14,9 +14,15 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import AsyncIterator
+from typing import AsyncIterator, Callable, Optional
 
 import httpx
+
+ProgressFn = Callable[[int, int, str], None]
+
+
+class SummarizationError(RuntimeError):
+    """Raised with a human-readable message; surfaced to the UI verbatim."""
 
 import config
 from languages import Language, resolve as resolve_lang
@@ -204,7 +210,14 @@ async def _chat(
     max_tokens: int = 1500,
     json_mode: bool = False,
 ) -> str:
-    payload = {
+    """Call LM Studio's /chat/completions. Returns the assistant text.
+
+    JSON mode is best-effort: some LM Studio models / older builds reject
+    the `response_format` field with a 400; in that case we transparently
+    retry without it. Network/timeout/HTTP errors are turned into clean
+    SummarizationError messages.
+    """
+    base_payload = {
         "model": config.LMSTUDIO_MODEL,
         "messages": [
             {"role": "system", "content": system},
@@ -214,18 +227,56 @@ async def _chat(
         "max_tokens": max_tokens,
         "stream": False,
     }
+
+    async def _post(payload: dict) -> httpx.Response:
+        try:
+            return await client.post(
+                f"{config.LMSTUDIO_BASE_URL}/chat/completions",
+                json=payload,
+                headers={"Authorization": f"Bearer {config.LMSTUDIO_API_KEY}"},
+                timeout=httpx.Timeout(600, connect=8),
+            )
+        except httpx.ConnectError as e:
+            raise SummarizationError(
+                f"Cannot reach LM Studio at {config.LMSTUDIO_BASE_URL}. "
+                "Open LM Studio → Local Server tab → click Start Server, "
+                "then retry."
+            ) from e
+        except httpx.ReadTimeout as e:
+            raise SummarizationError(
+                "LM Studio took too long to respond (>10 min). The loaded "
+                "model may be too slow on this machine — try a smaller one."
+            ) from e
+
+    payload = dict(base_payload)
     if json_mode:
         payload["response_format"] = {"type": "json_object"}
 
-    r = await client.post(
-        f"{config.LMSTUDIO_BASE_URL}/chat/completions",
-        json=payload,
-        headers={"Authorization": f"Bearer {config.LMSTUDIO_API_KEY}"},
-        timeout=600,
-    )
-    r.raise_for_status()
-    data = r.json()
-    return data["choices"][0]["message"]["content"]
+    r = await _post(payload)
+    if r.status_code == 400 and json_mode:
+        # Some models / builds reject response_format; retry plain.
+        log.info("LM Studio rejected JSON mode (HTTP 400); retrying plain")
+        r = await _post(base_payload)
+
+    if r.status_code >= 400:
+        snippet = r.text[:300].replace("\n", " ")
+        raise SummarizationError(
+            f"LM Studio returned HTTP {r.status_code}: {snippet}"
+        )
+
+    try:
+        data = r.json()
+    except json.JSONDecodeError as e:
+        raise SummarizationError(
+            f"LM Studio returned non-JSON response: {r.text[:300]}"
+        ) from e
+
+    try:
+        return data["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError) as e:
+        raise SummarizationError(
+            f"Unexpected LM Studio response shape: {json.dumps(data)[:300]}"
+        ) from e
 
 
 def _safe_parse_json(text: str) -> dict:
@@ -260,18 +311,19 @@ async def summarize_transcript(
     transcript: str,
     *,
     language: Language | str | None = None,
-    progress: AsyncIterator[str] | None = None,
+    on_progress: Optional[ProgressFn] = None,
 ) -> dict:
     """Returns {"markdown": str, "chunk_notes": [...], "num_chunks": int,
-                "language": str}."""
+                "language": str}.
+
+    `on_progress(step, total, label)` is invoked synchronously before each
+    LM Studio request so the UI can show what's happening.
+    """
     if isinstance(language, str) or language is None:
         lang = resolve_lang(language if isinstance(language, str) else None)
     else:
         lang = language
 
-    # For "auto" we still need a language name for the prompts. Default to
-    # English; in practice the server resolves the detected language before
-    # calling us.
     language_name = (
         lang.native_name if lang.key != "auto" else "the meeting's language"
     )
@@ -289,9 +341,13 @@ async def summarize_transcript(
     reduce_system = REDUCE_SYSTEM_TEMPLATE.format(language=language_name)
     reduce_template = _reduce_user_template(language_name)
 
+    total_steps = len(chunks) + 1   # all map steps + the reduce step
+    progress = on_progress or (lambda *_: None)
+
     chunk_notes: list[dict] = []
     async with httpx.AsyncClient() as client:
         for idx, chunk in enumerate(chunks, start=1):
+            progress(idx - 1, total_steps, f"Analyzing chunk {idx}/{len(chunks)}")
             user = MAP_USER_TEMPLATE.format(
                 idx=idx, total=len(chunks), chunk=chunk, language=language_name
             )
@@ -306,6 +362,7 @@ async def summarize_transcript(
             chunk_notes.append(_safe_parse_json(raw))
             log.info("map %d/%d done", idx, len(chunks))
 
+        progress(total_steps - 1, total_steps, "Composing final brief")
         notes_json = json.dumps(chunk_notes, ensure_ascii=False, indent=2)
         markdown = await _chat(
             client,
@@ -314,6 +371,7 @@ async def summarize_transcript(
             temperature=0.2,
             max_tokens=2000,
         )
+        progress(total_steps, total_steps, "Done")
 
     return {
         "markdown": markdown.strip(),

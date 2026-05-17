@@ -31,7 +31,7 @@ from fastapi.staticfiles import StaticFiles
 import config
 import transcribe
 from languages import LANGUAGES, Language, from_whisper_code, resolve as resolve_lang, ui_options
-from summarize import check_lmstudio, summarize_transcript
+from summarize import SummarizationError, check_lmstudio, summarize_transcript
 
 logging.basicConfig(
     level=logging.INFO,
@@ -60,6 +60,14 @@ class Session:
     requested_language_key: str = "auto"   # what the user picked in the UI
     detected_lang_code: Optional[str] = None  # ISO code locked after detection
     detection_confidence: float = 0.0
+
+    # Summarization status (so the frontend can show live progress).
+    summary_status: str = "idle"          # idle | running | done | error
+    summary_step: int = 0
+    summary_total: int = 0
+    summary_label: str = ""
+    summary_error: Optional[str] = None
+    summary_started_at: Optional[float] = None
 
     @property
     def dir(self) -> Path:
@@ -247,40 +255,30 @@ async def get_session(sid: str) -> dict:
             "detection_confidence": sess.detection_confidence,
             "effective_display": eff.display,
         },
+        "summarization": {
+            "status": sess.summary_status,
+            "step": sess.summary_step,
+            "total": sess.summary_total,
+            "label": sess.summary_label,
+            "error": sess.summary_error,
+            "started_at": sess.summary_started_at,
+        },
     }
 
 
-@app.post("/sessions/{sid}/finalize")
-async def finalize(sid: str) -> dict:
-    sess = SESSIONS.get(sid)
-    if not sess:
-        raise HTTPException(404, "Unknown session")
-
+async def _wait_for_transcription(sess: Session, *, max_wait: float = 600.0) -> None:
     waited = 0.0
-    while sess.pending_chunks > 0 and waited < 600:
+    while sess.pending_chunks > 0 and waited < max_wait:
         await asyncio.sleep(0.5)
         waited += 0.5
     if sess.pending_chunks > 0:
         raise HTTPException(504, "Timed out waiting for transcription")
 
-    transcript = sess.transcript_text()
-    if not transcript.strip():
-        raise HTTPException(400, "Transcript is empty; nothing to summarize")
 
-    eff = sess.effective_language
-    cleaned = transcribe.strip_fillers(transcript, eff)
-
-    try:
-        result = await summarize_transcript(cleaned, language=eff)
-    except Exception as e:  # noqa: BLE001
-        log.exception("Summarization failed")
-        raise HTTPException(502, f"LM Studio error: {e}")
-
-    sess.summary = result
+def _persist_meeting(sess: Session, *, transcript: str, eff: Language, result: dict) -> dict:
+    """Write transcript.txt, summary.md, meta.json and return the meta dict."""
     (sess.dir / "transcript.txt").write_text(transcript)
     (sess.dir / "summary.md").write_text(result["markdown"])
-
-    # Compute approximate duration from the transcript's last segment.
     duration = sess.segments[-1].end if sess.segments else 0.0
     title = _extract_title(result["markdown"]) or _fallback_title(sess.created_at, eff.display)
     meta = {
@@ -297,8 +295,99 @@ async def finalize(sid: str) -> dict:
         "num_chunks_summary": result.get("num_chunks", 0),
     }
     (sess.dir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2))
+    return meta
 
-    return {"summary": result, "language": eff.display, "meta": meta}
+
+async def _run_summarization(sess: Session, *, transcript: str) -> None:
+    """Background task: run the LLM map-reduce, persist, and update status."""
+    eff = sess.effective_language
+    cleaned = transcribe.strip_fillers(transcript, eff)
+
+    # Always save the transcript to disk *before* summarization runs, so
+    # if LM Studio is down the user keeps the transcript and can retry.
+    try:
+        (sess.dir / "transcript.txt").write_text(transcript)
+    except Exception:  # noqa: BLE001
+        log.exception("Could not persist transcript")
+
+    sess.summary_status = "running"
+    sess.summary_error = None
+    sess.summary_started_at = time.time()
+    sess.summary_step = 0
+    sess.summary_total = 1
+    sess.summary_label = "Starting…"
+
+    def _on_progress(step: int, total: int, label: str) -> None:
+        sess.summary_step = step
+        sess.summary_total = total
+        sess.summary_label = label
+
+    try:
+        result = await summarize_transcript(
+            cleaned, language=eff, on_progress=_on_progress
+        )
+    except SummarizationError as e:
+        log.warning("Summarization failed: %s", e)
+        sess.summary_status = "error"
+        sess.summary_error = str(e)
+        return
+    except Exception as e:  # noqa: BLE001
+        log.exception("Summarization crashed")
+        sess.summary_status = "error"
+        sess.summary_error = f"Unexpected error: {e}"
+        return
+
+    try:
+        sess.summary = result
+        _persist_meeting(sess, transcript=transcript, eff=eff, result=result)
+    except Exception as e:  # noqa: BLE001
+        log.exception("Persisting meeting failed")
+        sess.summary_status = "error"
+        sess.summary_error = f"Could not save summary to disk: {e}"
+        return
+
+    sess.summary_status = "done"
+    sess.summary_label = "Done"
+
+
+@app.post("/sessions/{sid}/finalize")
+async def finalize(sid: str) -> dict:
+    """Kick off summarization in the background. Returns immediately so the
+    UI can poll /sessions/{sid} for live progress instead of holding the
+    HTTP request open for minutes.
+    """
+    sess = SESSIONS.get(sid)
+    if not sess:
+        raise HTTPException(404, "Unknown session")
+
+    if sess.summary_status == "running":
+        return {"status": "running", "message": "Summarization already in progress"}
+
+    await _wait_for_transcription(sess)
+
+    transcript = sess.transcript_text()
+    if not transcript.strip():
+        raise HTTPException(400, "Transcript is empty; nothing to summarize")
+
+    asyncio.create_task(_run_summarization(sess, transcript=transcript))
+    return {"status": "running"}
+
+
+@app.post("/sessions/{sid}/summarize/retry")
+async def retry_summarize_session(sid: str) -> dict:
+    """Re-run summarization on an in-memory session (e.g. after LM Studio
+    was started). No re-recording needed.
+    """
+    sess = SESSIONS.get(sid)
+    if not sess:
+        raise HTTPException(404, "Unknown session")
+    if sess.summary_status == "running":
+        return {"status": "running"}
+    transcript = sess.transcript_text()
+    if not transcript.strip():
+        raise HTTPException(400, "No transcript to summarize")
+    asyncio.create_task(_run_summarization(sess, transcript=transcript))
+    return {"status": "running"}
 
 
 # ---------- Past meetings library ----------
@@ -322,14 +411,35 @@ def _list_meetings_on_disk() -> list[dict]:
         if not d.is_dir():
             continue
         meta_path = d / "meta.json"
-        if not meta_path.exists():
-            # Either still recording, or never finalized — skip.
-            continue
-        try:
-            meta = json.loads(meta_path.read_text())
+        transcript_path = d / "transcript.txt"
+        summary_path = d / "summary.md"
+
+        if meta_path.exists():
+            try:
+                meta = json.loads(meta_path.read_text())
+            except Exception:  # noqa: BLE001
+                log.exception("Bad meta.json for %s", d.name)
+                continue
+            meta["has_summary"] = summary_path.exists()
+            meta["has_transcript"] = transcript_path.exists()
             items.append(meta)
-        except Exception:  # noqa: BLE001
-            log.exception("Bad meta.json for %s", d.name)
+        elif transcript_path.exists():
+            # A finalized recording that never got summarized (e.g. LM
+            # Studio was offline). Surface it so the user can retry.
+            try:
+                ts = transcript_path.stat().st_mtime
+            except OSError:
+                ts = 0
+            items.append({
+                "id": d.name,
+                "title": _fallback_title(ts, "—"),
+                "created_at": ts,
+                "finalized_at": ts,
+                "duration_seconds": 0,
+                "language_display": "—",
+                "has_summary": False,
+                "has_transcript": True,
+            })
     items.sort(key=lambda m: m.get("finalized_at", 0), reverse=True)
     return items
 
@@ -349,6 +459,77 @@ async def get_meeting(mid: str) -> dict:
     transcript = (d / "transcript.txt").read_text() if (d / "transcript.txt").exists() else ""
     summary = (d / "summary.md").read_text() if (d / "summary.md").exists() else ""
     return {"meta": meta, "transcript": transcript, "summary_markdown": summary}
+
+
+def _hydrate_session_from_disk(mid: str) -> Optional[Session]:
+    """Rebuild a Session from a saved transcript so we can re-run the
+    map-reduce against LM Studio for a meeting that was finalized earlier
+    (or a session that already left memory).
+    """
+    d = config.RECORDINGS_DIR / mid
+    transcript_path = d / "transcript.txt"
+    if not transcript_path.exists():
+        return None
+    transcript = transcript_path.read_text()
+    meta = {}
+    if (d / "meta.json").exists():
+        try:
+            meta = json.loads((d / "meta.json").read_text())
+        except Exception:  # noqa: BLE001
+            pass
+
+    sess = Session(
+        id=mid,
+        created_at=meta.get("created_at", time.time()),
+        chunk_count=meta.get("num_chunks_audio", 0),
+        requested_language_key=meta.get("language_key", "auto"),
+        detected_lang_code=meta.get("language_detected"),
+    )
+    # Rebuild a single fake segment so we have *something* for duration.
+    sess.segments = [
+        transcribe.Segment(
+            start=0.0,
+            end=meta.get("duration_seconds", 0.0),
+            text=transcript,
+        )
+    ]
+    SESSIONS[mid] = sess
+    return sess
+
+
+@app.post("/meetings/{mid}/summarize")
+async def summarize_meeting(mid: str) -> dict:
+    """Re-summarize a meeting from its saved transcript on disk."""
+    sess = SESSIONS.get(mid) or _hydrate_session_from_disk(mid)
+    if sess is None:
+        raise HTTPException(404, "Meeting not found or has no transcript")
+    if sess.summary_status == "running":
+        return {"status": "running"}
+    transcript = sess.transcript_text()
+    if not transcript.strip():
+        raise HTTPException(400, "Transcript is empty")
+    asyncio.create_task(_run_summarization(sess, transcript=transcript))
+    return {"status": "running"}
+
+
+@app.get("/meetings/{mid}/summarize/status")
+async def meeting_summarize_status(mid: str) -> dict:
+    """Light-weight polling endpoint that works for both live sessions and
+    re-summarizations of past meetings."""
+    sess = SESSIONS.get(mid)
+    if sess is None:
+        # Not actively summarizing; fall back to whatever's on disk.
+        d = config.RECORDINGS_DIR / mid
+        if not (d / "meta.json").exists():
+            raise HTTPException(404, "Meeting not found")
+        return {"status": "done", "step": 0, "total": 0, "label": "", "error": None}
+    return {
+        "status": sess.summary_status,
+        "step": sess.summary_step,
+        "total": sess.summary_total,
+        "label": sess.summary_label,
+        "error": sess.summary_error,
+    }
 
 
 @app.delete("/meetings/{mid}")
