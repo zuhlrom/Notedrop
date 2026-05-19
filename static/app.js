@@ -47,6 +47,10 @@ const pastCard = $("past-card");
 const pastList = $("past-list");
 const pastEmpty = $("past-empty");
 const refreshPast = $("refresh-past");
+const audioWarn = $("audio-warning");
+const audioWarnMsg = $("audio-warning-msg");
+const audioWarnTitle = $("audio-warning-title");
+const levelHint = $("level-hint");
 
 // Audio state.
 //   recordingStream  : the stream actually fed to MediaRecorder
@@ -122,9 +126,16 @@ loadLanguages();
 // ---------- Audio source / device picker ----------
 
 const SOURCE_NOTES = {
-  mic: "",
-  system: "Picks up the meeting (and your speakers). When the share picker appears, choose the meeting's browser tab and check 'Share tab audio'. For desktop apps like Teams Desktop, install a virtual audio device (e.g. BlackHole) and use the Microphone source instead, selecting the virtual device.",
-  mix: "Records your microphone AND the meeting audio. When the share picker appears, choose the meeting's browser tab and check 'Share tab audio'. For desktop apps like Teams Desktop you'll need a virtual audio device (e.g. BlackHole) — use the Microphone source instead and select the virtual device.",
+  mic: "Records only your microphone. Best for in-person meetings or if you're calling in and just want your own voice captured.",
+  system: "Captures the meeting audio (everyone else). When Chrome's share dialog appears: " +
+          "for Teams/Zoom in the browser, pick the meeting TAB and tick \"Share tab audio\"; " +
+          "for Teams Desktop, pick \"Entire Screen\" and tick \"Share system audio\" " +
+          "(Chrome on macOS supports this since v105). " +
+          "If \"Share audio\" isn't checked you'll get a silent recording.",
+  mix:    "Records your microphone AND the meeting audio (recommended for online meetings). " +
+          "Two prompts appear: first the share dialog (pick the Teams tab + \"Share tab audio\", " +
+          "or \"Entire Screen\" + \"Share system audio\"), then your microphone. " +
+          "If the share dialog has no audio checkbox available, the meeting audio won't be captured.",
 };
 
 function updateSourceNote() {
@@ -208,24 +219,27 @@ async function getSystemStream() {
   if (!navigator.mediaDevices.getDisplayMedia) {
     throw new Error("Your browser doesn't support capturing system / tab audio. Use Chrome or Edge.");
   }
-  // We must request video to get the share-picker; we discard it after.
+  // We request video so the share-picker shows up; we drop the video track
+  // immediately after. We DON'T restrict displaySurface so the user can pick:
+  //   - "Chrome Tab"     -> "Share tab audio" (Teams/Zoom web)
+  //   - "Entire Screen"  -> "Share system audio" (Teams Desktop, macOS 12+)
+  //   - "Window"         -> usually no audio (browser limitation)
   const stream = await navigator.mediaDevices.getDisplayMedia({
-    video: { displaySurface: "browser" },
-    // Explicitly disable browser AEC/AGC on the meeting audio — we want it pristine.
+    video: true,
     audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
-    // Ask the picker to surface tab audio prominently in Chrome.
     selfBrowserSurface: "include",
     systemAudio: "include",
+    surfaceSwitching: "include",
   });
   if (stream.getAudioTracks().length === 0) {
     stream.getTracks().forEach(t => t.stop());
     throw new Error(
-      "No audio was shared. Re-pick the source and check 'Share tab audio' " +
-      "(only browser tabs can share audio on macOS)."
+      "No audio was shared. In the share dialog tick \"Share tab audio\" " +
+      "(if you picked a Chrome tab) or \"Share system audio\" (if you " +
+      "picked \"Entire Screen\"). Sharing a single Window can't include " +
+      "audio — pick the whole screen or the meeting's browser tab instead."
     );
   }
-  // We don't need the screen capture itself — drop the video track to stop
-  // any unnecessary CPU/GPU work and the on-screen "sharing" indicator video.
   stream.getVideoTracks().forEach(t => { t.stop(); stream.removeTrack(t); });
   return stream;
 }
@@ -340,6 +354,15 @@ function stopTimer() {
   timerInterval = null;
 }
 
+// Rolling peak across the level-meter samples — used to decide if the input
+// is essentially silent and to drive the client-side warning banner.
+let levelStartMs = 0;
+let recentPeak = 0;            // 0..1, decays
+let observedAnyAudio = false;  // sticky once peak exceeds threshold
+
+const SILENCE_PEAK = 0.04;     // ~ -28 dBFS — anything quieter than this is "no speech"
+const SILENT_WARN_AFTER_MS = 4000;  // warn if still silent after 4s
+
 function startLevelMeter() {
   audioCtx = new (window.AudioContext || window.webkitAudioContext)();
   const src = audioCtx.createMediaStreamSource(recordingStream);
@@ -347,15 +370,44 @@ function startLevelMeter() {
   analyser.fftSize = 1024;
   src.connect(analyser);
   const buf = new Uint8Array(analyser.fftSize);
+  levelStartMs = performance.now();
+  recentPeak = 0;
+  observedAnyAudio = false;
+  levelEl.classList.remove("silent");
+  levelHint.textContent = "Speak normally — the bar should reach the orange/green zone.";
+  levelHint.className = "level-hint";
+
   const tick = () => {
     analyser.getByteTimeDomainData(buf);
     let peak = 0;
     for (let i = 0; i < buf.length; i++) {
-      const v = Math.abs(buf[i] - 128);
+      const v = Math.abs(buf[i] - 128) / 128;
       if (v > peak) peak = v;
     }
-    const pct = Math.min(100, (peak / 128) * 220);
+    // Smooth decay so the bar doesn't strobe.
+    recentPeak = Math.max(peak, recentPeak * 0.85);
+    if (peak > SILENCE_PEAK * 2) observedAnyAudio = true;
+
+    const pct = Math.min(100, recentPeak * 220);
     levelEl.style.width = pct.toFixed(1) + "%";
+
+    const elapsed = performance.now() - levelStartMs;
+    if (!observedAnyAudio && elapsed > SILENT_WARN_AFTER_MS) {
+      levelEl.classList.add("silent");
+      showAudioWarning(
+        "No microphone signal detected",
+        clientSilenceHint()
+      );
+      levelHint.textContent = "Bar isn't moving — see warning above.";
+      levelHint.className = "level-hint bad";
+    } else if (observedAnyAudio) {
+      levelEl.classList.remove("silent");
+      // Don't hide a *server-side* warning here (it may be more authoritative);
+      // only hide the client-side "no mic signal" one.
+      if (audioWarn._source === "client") hideAudioWarning();
+      levelHint.textContent = "Audio looks good — speak normally.";
+      levelHint.className = "level-hint";
+    }
     levelRAF = requestAnimationFrame(tick);
   };
   tick();
@@ -367,6 +419,36 @@ function stopLevelMeter() {
   audioCtx = null;
   analyser = null;
   levelEl.style.width = "0%";
+  levelEl.classList.remove("silent");
+}
+
+function clientSilenceHint() {
+  const src = sourceSel.value;
+  if (src === "mic") {
+    return "Your microphone isn't producing any signal. Check that it's not muted, " +
+           "that another app (Teams, Zoom) doesn't have it open exclusively, and " +
+           "that the right input device is selected above.";
+  }
+  if (src === "system") {
+    return "No audio is coming from the share you picked. Stop the recording and " +
+           "start again, then in the share dialog tick \"Share tab audio\" (for a " +
+           "browser tab) or \"Share system audio\" (for \"Entire Screen\"). Sharing " +
+           "a single Window doesn't include audio.";
+  }
+  return "No audio is coming through. Either your microphone is muted/busy, OR the " +
+         "share dialog didn't have \"Share audio\" enabled. Stop the recording, " +
+         "fix the source, and start again.";
+}
+
+function showAudioWarning(title, msg, source = "client") {
+  audioWarnTitle.textContent = title || "No audio detected";
+  audioWarnMsg.textContent = msg || "";
+  audioWarn.hidden = false;
+  audioWarn._source = source;
+}
+function hideAudioWarning() {
+  audioWarn.hidden = true;
+  audioWarn._source = null;
 }
 
 async function uploadChunk(blob, offsetSeconds) {
@@ -445,6 +527,7 @@ async function startRecording() {
   langSel.disabled = true;
   lastSummaryStatus = "idle";
   activeMeetingId = null;
+  hideAudioWarning();
 
   startLevelMeter();
   startTimer();
@@ -544,6 +627,13 @@ async function pollSession() {
     if (j.transcript_text) {
       trEl.textContent = j.transcript_text;
       trEl.scrollTop = trEl.scrollHeight;
+    }
+    // Server-side audio warning takes precedence (it's based on what was
+    // actually decoded by Whisper, not just what the meter thought).
+    if (j.audio && j.audio.warning) {
+      showAudioWarning("I'm not hearing any speech", j.audio.warning, "server");
+    } else if (j.audio && j.audio.non_silent_chunks > 0 && audioWarn._source === "server") {
+      hideAudioWarning();
     }
     handleSummaryStatus(j);
   } catch (_) {}

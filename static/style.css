@@ -227,6 +227,44 @@ button.primary.recording {
   background: linear-gradient(90deg, var(--accent), var(--accent-2));
   transition: width 80ms linear;
 }
+.level.silent {
+  background: linear-gradient(90deg, #f59e0b, #ef4444);
+}
+.level-hint {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--muted);
+  text-align: right;
+  min-height: 16px;
+}
+.level-hint.warn { color: var(--warn); }
+.level-hint.bad  { color: var(--bad); }
+
+.audio-warning {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+  padding: 12px 14px;
+  margin: 0 0 12px;
+  background: rgba(248, 113, 113, 0.10);
+  border: 1px solid rgba(248, 113, 113, 0.45);
+  border-radius: 10px;
+  color: #fecaca;
+  font-size: 13px;
+  line-height: 1.45;
+}
+.audio-warning-icon {
+  flex-shrink: 0;
+  width: 22px; height: 22px;
+  border-radius: 50%;
+  background: var(--bad);
+  color: #1a0a0a;
+  font-weight: 800;
+  font-size: 14px;
+  display: grid; place-items: center;
+}
+.audio-warning-body strong { color: #fff; display: block; margin-bottom: 2px; }
+.audio-warning-msg { color: #fecaca; }
 
 .transcript {
   max-height: 320px;

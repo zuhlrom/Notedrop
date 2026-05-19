@@ -69,6 +69,13 @@ class Session:
     summary_error: Optional[str] = None
     summary_started_at: Optional[float] = None
 
+    # Audio quality tracking — if we keep receiving silent chunks, the
+    # frontend needs to show the user "I'm not hearing you" *now* rather
+    # than waiting until they stop and discover an empty transcript.
+    silent_chunks: int = 0
+    non_silent_chunks: int = 0
+    transcribe_errors: int = 0
+
     @property
     def dir(self) -> Path:
         d = config.RECORDINGS_DIR / self.id
@@ -186,7 +193,7 @@ def _transcribe_chunk_sync(session_id: str, chunk_idx: int, time_offset: float) 
         # Lock the detected language after the first successful chunk so
         # subsequent chunks always use the same one (Whisper's per-chunk
         # detection can be flaky on short or noisy audio).
-        if sess.detected_lang_code is None and result.language:
+        if sess.detected_lang_code is None and result.language and not result.is_silent:
             sess.detected_lang_code = result.language
             sess.detection_confidence = result.language_probability
             log.info(
@@ -198,12 +205,44 @@ def _transcribe_chunk_sync(session_id: str, chunk_idx: int, time_offset: float) 
 
         segs = transcribe.clean_segments(result.segments)
         sess.segments.extend(segs)
-        log.info("session=%s chunk=%d -> %d segments", session_id, chunk_idx, len(segs))
+        if result.is_silent or not segs:
+            sess.silent_chunks += 1
+            log.info(
+                "session=%s chunk=%d silent (no speech detected)", session_id, chunk_idx
+            )
+        else:
+            sess.non_silent_chunks += 1
+            log.info(
+                "session=%s chunk=%d -> %d segments", session_id, chunk_idx, len(segs)
+            )
     except Exception as e:  # noqa: BLE001
         log.exception("Transcription failed for %s chunk %d", session_id, chunk_idx)
+        sess.transcribe_errors += 1
         sess.error = f"Transcription error: {e}"
     finally:
         sess.pending_chunks = max(0, sess.pending_chunks - 1)
+
+
+def _audio_warning_for(sess: Session) -> Optional[str]:
+    """If the session looks silent, return a user-facing warning message."""
+    processed = sess.silent_chunks + sess.non_silent_chunks
+    if processed == 0:
+        return None
+    if sess.non_silent_chunks > 0:
+        return None
+    # 2+ chunks processed and every single one was silent — almost certainly
+    # the user's audio source is wrong, the mic is muted, or another app is
+    # holding the input device.
+    if sess.silent_chunks >= 2:
+        return (
+            "I'm not hearing any speech yet. Common causes: another app "
+            "(Teams, Zoom) is using your microphone exclusively, the wrong "
+            "input device is selected, the mic is muted, or — if you picked "
+            "'System / browser tab' — the share dialog did not have "
+            "\"Share audio\" / \"Share tab audio\" enabled. Try stopping, "
+            "switching the source, and starting again."
+        )
+    return None
 
 
 @app.post("/sessions/{sid}/chunk")
@@ -254,6 +293,12 @@ async def get_session(sid: str) -> dict:
             "detected_code": sess.detected_lang_code,
             "detection_confidence": sess.detection_confidence,
             "effective_display": eff.display,
+        },
+        "audio": {
+            "silent_chunks": sess.silent_chunks,
+            "non_silent_chunks": sess.non_silent_chunks,
+            "transcribe_errors": sess.transcribe_errors,
+            "warning": _audio_warning_for(sess),
         },
         "summarization": {
             "status": sess.summary_status,
@@ -367,7 +412,23 @@ async def finalize(sid: str) -> dict:
 
     transcript = sess.transcript_text()
     if not transcript.strip():
-        raise HTTPException(400, "Transcript is empty; nothing to summarize")
+        # Surface the most actionable explanation we have.
+        if sess.silent_chunks > 0 and sess.non_silent_chunks == 0:
+            msg = (
+                "Recording finished but every audio chunk was silent — "
+                "nothing was transcribed, so there's nothing to summarize. "
+                "Most likely the wrong audio source was selected, the mic "
+                "was muted, or another app (Teams/Zoom) was holding the "
+                "microphone. Try recording again with a different source."
+            )
+        elif sess.transcribe_errors > 0:
+            msg = (
+                "Recording finished but transcription failed on every "
+                "chunk. Check the server logs for the underlying error."
+            )
+        else:
+            msg = "Transcript is empty; nothing to summarize."
+        raise HTTPException(400, msg)
 
     asyncio.create_task(_run_summarization(sess, transcript=transcript))
     return {"status": "running"}
