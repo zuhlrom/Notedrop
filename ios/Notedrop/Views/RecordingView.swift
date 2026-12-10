@@ -1,19 +1,20 @@
 import SwiftUI
 
 /// The big record button + live status. Owns the per-meeting flow:
-/// record → transcribe → (placeholder) summarise → save.
+/// record → transcribe → summarise → save.
 struct RecordingView: View {
     @State private var recorder = AudioRecorder()
     @State private var transcription = TranscriptionService.shared
     @State private var summarization = SummarizationService.shared
+    @State private var processor = MeetingProcessor.shared
+    @State private var settings = AppSettings.shared
     @State private var store = MeetingStore.shared
 
     @State private var currentMeetingID: String?
-    @State private var isProcessing = false
     @State private var errorMessage: String?
 
     var body: some View {
-        VStack(spacing: 16) {
+        VStack(spacing: 14) {
             HStack {
                 Image(systemName: store.isUsingiCloud ? "icloud.fill" : "internaldrive")
                     .foregroundStyle(.secondary)
@@ -28,13 +29,19 @@ struct RecordingView: View {
             timerView
             levelMeter
             recordButton
+            languageMenu
 
-            if let msg = currentStatusMessage {
-                Text(msg)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal)
+            if let msg = statusMessage {
+                VStack(spacing: 6) {
+                    Text(msg)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                    if let progress = statusProgress {
+                        ProgressView(value: progress).frame(maxWidth: 220)
+                    }
+                }
+                .padding(.horizontal)
             }
 
             if let errorMessage {
@@ -45,7 +52,7 @@ struct RecordingView: View {
                     .padding(.horizontal)
             }
         }
-        .padding(.vertical, 16)
+        .padding(.vertical, 14)
     }
 
     // MARK: - Subviews
@@ -56,6 +63,10 @@ struct RecordingView: View {
         case .recording:
             Label("REC", systemImage: "circle.fill")
                 .foregroundStyle(.red)
+                .font(.caption.weight(.bold))
+        case .interrupted:
+            Label("PAUSED", systemImage: "pause.circle.fill")
+                .foregroundStyle(.orange)
                 .font(.caption.weight(.bold))
         default:
             EmptyView()
@@ -88,46 +99,87 @@ struct RecordingView: View {
         Button(action: toggle) {
             ZStack {
                 Circle()
-                    .fill(recorder.state.isRecording ? Color.red : Color.blue)
+                    .fill(isRecording ? Color.red : Color.blue)
                     .frame(width: 96, height: 96)
-                    .shadow(color: (recorder.state.isRecording ? Color.red : Color.blue).opacity(0.4),
+                    .shadow(color: (isRecording ? Color.red : Color.blue).opacity(0.4),
                             radius: 16, y: 4)
-                Image(systemName: recorder.state.isRecording ? "stop.fill" : "mic.fill")
+                Image(systemName: isRecording ? "stop.fill" : "mic.fill")
                     .font(.system(size: 36, weight: .bold))
                     .foregroundStyle(.white)
             }
         }
-        .disabled(isProcessing)
-        .accessibilityLabel(recorder.state.isRecording ? "Stop recording" : "Start recording")
+        .disabled(!isRecording && processor.isBusy)
+        .opacity(!isRecording && processor.isBusy ? 0.5 : 1)
+        .accessibilityLabel(isRecording ? "Stop recording" : "Start recording")
     }
 
-    private var currentStatusMessage: String? {
-        if isProcessing {
-            switch transcription.status {
-            case .loadingModel(let name):
-                return "Preparing transcription model (\(name))…"
-            case .downloadingModel(let p):
-                return "Downloading model… \(Int(p * 100))%"
-            case .transcribing:
-                return "Transcribing on-device…"
-            case .done:
-                if case .running(let s, let t, let label) = summarization.status {
-                    return "\(label) (\(s)/\(t))"
+    /// The meeting language often changes from one meeting to the next, so
+    /// it is one tap away instead of buried in Settings.
+    private var languageMenu: some View {
+        Menu {
+            Picker("Language", selection: $settings.language) {
+                ForEach(MeetingLanguage.allCases) { language in
+                    Text(language.displayName).tag(language)
                 }
-                return "Saving…"
-            case .failed(let m):
-                return "Transcription failed: \(m)"
-            case .idle:
-                return "Working…"
+            }
+        } label: {
+            Label(settings.language.displayName, systemImage: "globe")
+                .font(.footnote.weight(.medium))
+        }
+        .disabled(isRecording || processor.isBusy)
+    }
+
+    private var statusMessage: String? {
+        if isRecording {
+            switch transcription.status {
+            case .downloadingModel(_, let p):
+                return "Downloading speech model in the background… \(Int(p * 100))%"
+            case .loadingModel:
+                return "Preparing speech model in the background…"
+            default:
+                return nil
             }
         }
-        return nil
+        guard processor.isBusy else { return nil }
+        switch transcription.status {
+        case .downloadingModel(_, let p):
+            return "Downloading speech model… \(Int(p * 100))%"
+        case .loadingModel:
+            return "Preparing speech model…"
+        case .preparingSpeechAssets(let p):
+            return p.map { "Installing Apple speech model… \(Int($0 * 100))%" } ?? "Preparing Apple speech model…"
+        case .transcribing(let p):
+            return p.map { "Transcribing on-device… \(Int($0 * 100))%" } ?? "Transcribing on-device…"
+        case .failed(let message):
+            return "Transcription failed: \(message)"
+        case .idle:
+            if case .running(let step, let total, let label) = summarization.status {
+                return total > 1 ? "\(label) (\(step)/\(total))" : label
+            }
+            return "Saving…"
+        }
+    }
+
+    private var statusProgress: Double? {
+        switch transcription.status {
+        case .downloadingModel(_, let p): return p
+        case .transcribing(let p) where processor.isBusy: return p
+        case .preparingSpeechAssets(let p) where processor.isBusy: return p
+        default: return nil
+        }
+    }
+
+    private var isRecording: Bool {
+        switch recorder.state {
+        case .recording, .interrupted: return true
+        default: return false
+        }
     }
 
     // MARK: - Actions
 
     private func toggle() {
-        if recorder.state.isRecording {
+        if isRecording {
             Task { await stop() }
         } else {
             Task { await start() }
@@ -136,12 +188,11 @@ struct RecordingView: View {
 
     private func start() async {
         errorMessage = nil
-        let id = UUID().uuidString.prefix(12).lowercased()
-        let url = store.audioURL(for: String(id))
-        currentMeetingID = String(id)
+        let id = String(UUID().uuidString.prefix(12)).lowercased()
+        currentMeetingID = id
 
-        let m = Meeting(
-            id: String(id),
+        let meeting = Meeting(
+            id: id,
             title: defaultTitle(now: Date()),
             createdAt: Date(),
             finishedAt: nil,
@@ -150,12 +201,13 @@ struct RecordingView: View {
             languageDisplay: nil,
             hasTranscript: false,
             hasSummary: false,
-            whisperModel: TranscriptionService.shared.modelName,
-            summaryError: nil
+            whisperModel: nil,
+            summaryError: nil,
+            languageChoice: settings.language
         )
-        store.save(m)
+        store.save(meeting)
 
-        if await recorder.start(writingTo: url) == nil {
+        guard await recorder.start(writingTo: store.recordingURL(for: id)) else {
             switch recorder.state {
             case .denied:
                 errorMessage = "Microphone permission was denied. Enable it in Settings → Notedrop."
@@ -164,44 +216,38 @@ struct RecordingView: View {
             default:
                 errorMessage = "Could not start recording."
             }
-            store.delete(m)
+            store.delete(meeting)
+            currentMeetingID = nil
+            return
+        }
+
+        // Download/load the Whisper model while the meeting runs, so the
+        // transcript is ready sooner after Stop.
+        if usesWhisper {
+            transcription.preloadWhisperModel(settings.whisperModel.rawValue)
         }
     }
 
     private func stop() async {
-        let elapsed = recorder.elapsed
-        recorder.stop()
-        guard let id = currentMeetingID,
-              var meeting = store.meetings.first(where: { $0.id == id }) else { return }
+        let duration = recorder.stop()
+        guard let id = currentMeetingID, var meeting = store.meeting(id: id) else { return }
 
-        meeting.durationSeconds = elapsed
+        _ = await AudioFinalizer.convertToM4A(caf: store.recordingURL(for: id), m4a: store.m4aURL(for: id))
+        meeting.durationSeconds = duration
         meeting.finishedAt = Date()
         store.save(meeting)
 
-        isProcessing = true
-        defer { isProcessing = false }
-
-        do {
-            let result = try await transcription.transcribe(audioURL: store.audioURL(for: id))
-            try result.text.write(to: store.transcriptURL(for: id), atomically: true, encoding: .utf8)
-            meeting.hasTranscript = true
-            meeting.languageCode = result.detectedLanguage
-            meeting.languageDisplay = languageName(result.detectedLanguage)
-            store.save(meeting)
-
-            let brief = await summarization.summarize(transcript: result.text,
-                                                      languageCode: result.detectedLanguage)
-            try brief.write(to: store.summaryURL(for: id), atomically: true, encoding: .utf8)
-            meeting.hasSummary = true
-            // Pull a real title from the brief's H1 if present.
-            if let title = firstHeading(in: brief) { meeting.title = title }
-            store.save(meeting)
-        } catch {
-            errorMessage = "Transcription failed: \(error.localizedDescription)"
-        }
+        await processor.process(meetingID: id)
+        if let error = processor.lastError { errorMessage = error }
     }
 
     // MARK: - Helpers
+
+    private var usesWhisper: Bool {
+        guard settings.engine == .appleSpeech else { return true }
+        if #available(iOS 26.0, *) { return !AppleSpeechEngine.isAvailable }
+        return true
+    }
 
     private func formatTime(_ t: TimeInterval) -> String {
         let total = Int(t)
@@ -216,25 +262,5 @@ struct RecordingView: View {
         let f = DateFormatter()
         f.dateStyle = .medium; f.timeStyle = .short
         return "Meeting · " + f.string(from: now)
-    }
-
-    private func languageName(_ code: String?) -> String? {
-        guard let code else { return nil }
-        return Locale.current.localizedString(forLanguageCode: code)?.capitalized ?? code.uppercased()
-    }
-
-    private func firstHeading(in markdown: String) -> String? {
-        for line in markdown.split(separator: "\n") {
-            let s = line.trimmingCharacters(in: .whitespaces)
-            if s.hasPrefix("# ") { return String(s.dropFirst(2)).trimmingCharacters(in: .whitespaces) }
-        }
-        return nil
-    }
-}
-
-private extension AudioRecorder.State {
-    var isRecording: Bool {
-        if case .recording = self { return true }
-        return false
     }
 }

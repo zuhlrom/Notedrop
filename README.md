@@ -4,7 +4,8 @@ A fully-local meeting capture and summarization app.
 
 > **Notedrop — iOS companion app:** see [`ios/README.md`](ios/README.md).
 > Native SwiftUI app that records on the phone, transcribes on-device with
-> WhisperKit, and saves to iCloud Drive. Submission-ready assets live in
+> Whisper Large v3 Turbo (WhisperKit) or Apple SpeechAnalyzer, writes the
+> brief with Apple Intelligence, and saves to iCloud Drive. Submission-ready assets live in
 > [`ios/AppStore/`](ios/AppStore/).
 
 - **Audio capture** in the browser (MediaRecorder, Opus @ 64 kbps, mono 16 kHz)

@@ -2,10 +2,11 @@ import SwiftUI
 
 struct MeetingListView: View {
     @State private var store = MeetingStore.shared
+    @State private var processor = MeetingProcessor.shared
 
     var body: some View {
         Group {
-            if store.meetings.isEmpty {
+            if visibleMeetings.isEmpty {
                 ContentUnavailableView(
                     "No meetings yet",
                     systemImage: "mic.slash",
@@ -13,9 +14,9 @@ struct MeetingListView: View {
                 )
             } else {
                 List {
-                    ForEach(store.meetings) { meeting in
+                    ForEach(visibleMeetings) { meeting in
                         NavigationLink {
-                            MeetingDetailView(meeting: meeting)
+                            MeetingDetailView(meetingID: meeting.id)
                         } label: {
                             row(meeting)
                         }
@@ -28,40 +29,56 @@ struct MeetingListView: View {
         }
     }
 
+    /// The meeting currently being recorded has no `finishedAt` yet.
+    private var visibleMeetings: [Meeting] {
+        store.meetings.filter { $0.finishedAt != nil }
+    }
+
     @ViewBuilder
     private func row(_ m: Meeting) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(m.title).font(.body.weight(.semibold)).lineLimit(2)
             HStack(spacing: 6) {
-                Text(formatDate(m.finishedAt ?? m.createdAt))
+                Text((m.finishedAt ?? m.createdAt).formatted(date: .abbreviated, time: .shortened))
                 Text("·")
                 Text(formatDuration(m.durationSeconds))
                 if let l = m.languageDisplay {
                     Text("·")
                     Text(l)
                 }
-                if !m.hasSummary { Text("·"); Text("No summary").foregroundStyle(.orange) }
+                statusLabel(m)
             }
             .font(.caption).foregroundStyle(.secondary)
         }
         .padding(.vertical, 2)
     }
 
-    private func delete(at offsets: IndexSet) {
-        for i in offsets {
-            store.delete(store.meetings[i])
+    @ViewBuilder
+    private func statusLabel(_ m: Meeting) -> some View {
+        if processor.activeMeetingID == m.id {
+            Text("·")
+            Text("Processing…").foregroundStyle(.blue)
+        } else if !m.hasTranscript {
+            Text("·")
+            Text("Not transcribed").foregroundStyle(.orange)
+        } else if !m.hasSummary {
+            Text("·")
+            Text("No summary").foregroundStyle(.orange)
         }
     }
 
-    private func formatDate(_ d: Date) -> String {
-        let f = DateFormatter()
-        f.dateStyle = .medium; f.timeStyle = .short
-        return f.string(from: d)
+    private func delete(at offsets: IndexSet) {
+        // Resolve all rows first: deleting shifts the indices of later rows.
+        let doomed = offsets.map { visibleMeetings[$0] }
+        for meeting in doomed where processor.activeMeetingID != meeting.id {
+            store.delete(meeting)
+        }
     }
 
     private func formatDuration(_ t: TimeInterval) -> String {
         guard t > 0 else { return "—" }
         let m = Int(t) / 60
+        if m < 1 { return "\(Int(t)) s" }
         if m < 60 { return "\(m) min" }
         return "\(m / 60)h \(m % 60)m"
     }

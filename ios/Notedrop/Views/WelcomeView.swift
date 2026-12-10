@@ -37,7 +37,10 @@ struct WelcomeView: View {
                        body: "If iCloud Drive is enabled, your meetings sync to your other Apple devices and show up in Files.")
                 bullet(icon: "arrow.down.circle",
                        title: "One-time download",
-                       body: "After your first recording, a small speech-recognition model (about 150 MB) downloads in the background. Best on Wi-Fi.")
+                       body: "When you start your first recording, the speech-recognition model (about 630 MB) downloads in the background. Best on Wi-Fi. You can pick a smaller model in Settings.")
+                bullet(icon: "sparkles",
+                       title: "Smart briefs",
+                       body: "On iPhones with Apple Intelligence, an on-device model writes a brief with decisions, action items and owners.")
             }
             .padding(.horizontal, 28)
 

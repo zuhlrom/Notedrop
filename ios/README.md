@@ -1,26 +1,36 @@
-# Notedrop — iOS app (Phase 1)
+# Notedrop — iOS app
 
-Native SwiftUI app that records meetings, transcribes them on-device with [WhisperKit](https://github.com/argmaxinc/argmax-oss-swift), and saves audio + transcript + brief to your iCloud Drive (or just to the device).
+Native SwiftUI app that records meetings, transcribes them on-device with [WhisperKit](https://github.com/argmaxinc/argmax-oss-swift) or Apple's SpeechAnalyzer, writes a brief with Apple Intelligence, and saves audio + transcript + brief to your iCloud Drive (or just to the device).
 
-## What works in Phase 1
+## Features
 
-- ✅ Microphone capture with background recording (screen lock OK)
-- ✅ Live timer + level meter
-- ✅ On-device transcription via WhisperKit (model auto-downloads on first run)
-- ✅ Auto language detection (English, German, etc.)
-- ✅ Past meetings list with swipe-to-delete
-- ✅ Share sheet: send transcript / summary / audio anywhere
-- ✅ iCloud Drive integration — meetings show up in **Files → iCloud Drive → Notedrop**
-- ✅ Local-only fallback when iCloud isn't available
-- ⚠️ **Summarization is a placeholder** — extractive heuristic that produces *something* in the right shape. The real local-LLM brief lands in Phase 2.
+- Microphone capture with background recording (screen lock OK); phone calls pause and auto-resume the recording
+- Crash-safe recording: audio is written as CAF while recording, so a meeting survives the app being killed and is recovered on next launch; converted to M4A on stop
+- On-device transcription, two engines (Settings → Transcription):
+  - **Whisper Large v3 Turbo** via WhisperKit 1.1 (default) — best for Swiss German and mixed-language meetings, automatic language detection, works offline after a one-time download
+  - **Apple Speech** (iOS 26+) — Apple's system speech model: no app download, very fast, runs outside the app's memory; needs a fixed language
+- The Whisper model downloads in the background **while you record**, with progress, and is cached for offline use
+- Long meetings: audio is streamed from disk (bounded memory) and split at silences so windows are decoded in parallel
+- Whisper artefacts removed (repeated lines, `[Music]` tags, "Untertitel der Amara.org-Community"-style hallucinations)
+- **Apple Intelligence brief** (iOS 26+, Apple Intelligence devices): map-reduce over the transcript with structured output — content, decisions, action items with owners and due dates, next steps, open questions — in the meeting's language, with a specific title. Other devices get a quick extractive brief.
+- Quick language picker under the record button (Auto, English, German, Swiss German, Austrian German, Dutch, French, Italian, Spanish)
+- "Transcribe Again" / "Regenerate Brief" on any meeting (e.g. after switching model or engine)
+- Rendered brief (headings, lists, action-item table)
+- iCloud Drive integration — meetings show up in **Files → iCloud Drive → Notedrop**; local-only fallback otherwise
+- Share sheet: send transcript / summary / audio anywhere
 
-## What lands in Phase 2 (next iteration)
+### What changed in 0.2
 
-- llama.cpp via Swift Package Manager
-- Ship-or-download a small instruct model (Qwen 2.5 1.5B / Phi-3.5 mini / Llama 3.2 3B)
-- Same map-reduce pipeline as the Mac version, ported to Swift
-- Localized briefs (German, etc.)
-- Real markdown rendering for tables in the brief
+| Area | 0.1 | 0.2 |
+|---|---|---|
+| Whisper model | `base` (≈5 % WER on LibriSpeech) | `large-v3-v20240930_626MB` (≈1.9 %) on supported devices |
+| Language auto-detect | Broken — WhisperKit silently decoded every meeting as **English** | Detected from three windows across the recording, then locked |
+| Engines | Whisper only | Whisper or Apple SpeechAnalyzer |
+| Model download | After you pressed Stop, no progress shown | During the recording, with progress, cached offline |
+| Brief | Placeholder heuristic | Apple Intelligence map-reduce (fallback: improved heuristic) |
+| Crash during recording | Recording lost (unfinalized M4A) | Recovered on next launch |
+
+Meetings recorded with 0.1 in a non-English language were affected by the auto-detect bug — open them and use **↻ → Transcribe Again**.
 
 ## Requirements
 
@@ -52,28 +62,20 @@ open Notedrop.xcodeproj
 # 5. Plug in your iPhone, select it as the run target, press ⌘R
 ```
 
-The first build pulls WhisperKit (~30 MB) via SwiftPM. The first time you record a meeting and stop, the app downloads the chosen Whisper model (~150 MB for the default `base`, ~480 MB for `small`, ~626 MB for the recommended `large-v3-v20240930_626MB`). You'll see the download progress in the status text under the record button.
+The first build pulls WhisperKit via SwiftPM. When you start your first recording, the app downloads the selected Whisper model in the background (~626 MB for the default Large v3 Turbo). Progress shows under the record button and in Settings, where you can also download it ahead of time.
 
-## Choosing a Whisper model
+## Choosing a transcription engine and model
 
-Edit `Notedrop/Services/TranscriptionService.swift`:
+Everything is in the in-app **Settings** (gear icon). The default model is the largest one WhisperKit supports on the device.
 
-```swift
-var modelName: String = "base"   // try "small", "medium", or
-                                 // "large-v3-v20240930_626MB"
-```
+| Option | Size | Best for |
+|---|---|---|
+| Whisper **Large v3 Turbo** (`large-v3-v20240930_626MB`) | 626 MB | **Default.** Best multilingual accuracy, Swiss German, mixed-language meetings. Argmax's recommended iOS model. |
+| Whisper Small | 480 MB | Older devices, clear speech |
+| Whisper Base | 150 MB | Fastest, lowest accuracy |
+| Apple Speech (iOS 26+) | system asset | Fast, no app download, strong on English and clean German. Needs a fixed language (no auto-detect). |
 
-Recommendations:
-
-| Model | Disk | Speed (iPhone 15 Pro) | Quality |
-|---|---|---|---|
-| `tiny` | 75 MB | ~10× realtime | Debug only |
-| `base` | 150 MB | ~6× realtime | Good for English / clear speech |
-| `small` | 480 MB | ~3× realtime | **Recommended** for general meetings |
-| `medium` | 1.5 GB | ~1.5× realtime | Better for accented / multilingual |
-| `large-v3-v20240930_626MB` | 626 MB | ~2× realtime | **Best multilingual incl. Swiss German** |
-
-Argmax recommends `large-v3-v20240930_626MB` for accuracy — it's a quantized large-v3 variant that's smaller than `medium` but more accurate. Worth using if you mainly do German / Swiss German meetings.
+For reference, independent 2026 benchmarks (LibriSpeech test-clean WER): Whisper base 5.0 %, small 3.3 %, large-v3-turbo 1.9 %, Apple SpeechAnalyzer 1.8 %, Parakeet TDT v3 2.2 %. NVIDIA Parakeet (via FluidAudio) is the strongest on conversational English but has no Swiss German support, so it isn't bundled.
 
 ## File layout
 
@@ -92,14 +94,20 @@ ios/
     │   ├── WelcomeView.swift
     │   ├── RecordingView.swift
     │   ├── MeetingListView.swift
-    │   └── MeetingDetailView.swift
+    │   ├── MeetingDetailView.swift
+    │   ├── SettingsView.swift
+    │   └── MarkdownView.swift
     ├── Services/
-    │   ├── AudioRecorder.swift
-    │   ├── TranscriptionService.swift   ← WhisperKit wrapper
-    │   ├── SummarizationService.swift   ← on-device extractive brief
-    │   └── MeetingStore.swift           ← iCloud-aware persistence
+    │   ├── AudioRecorder.swift          ← crash-safe CAF recording, interruptions
+    │   ├── TranscriptionService.swift   ← WhisperKit engine + model cache
+    │   ├── AppleSpeechEngine.swift      ← SpeechAnalyzer engine (iOS 26)
+    │   ├── SummarizationService.swift   ← Apple Intelligence / extractive brief
+    │   ├── MeetingProcessor.swift       ← transcribe → summarize pipeline
+    │   ├── AppSettings.swift
+    │   └── MeetingStore.swift           ← iCloud-aware persistence + recovery
     ├── Models/
-    │   └── Meeting.swift
+    │   ├── Meeting.swift
+    │   └── MeetingLanguage.swift        ← languages, headings, fillers
     └── Assets.xcassets/
 ```
 
@@ -132,4 +140,5 @@ Submission flow:
 ## Known iOS limitations
 
 - iOS sandboxes audio at the OS level — **the app cannot record other apps' audio** (e.g. the Teams call audio coming out of your phone speaker). It can only record what comes in through the microphone. For online-meeting capture, the Mac/web version of this project is still the way to go.
-- Background recording continues for as long as the OS permits. iOS may suspend a background app under heavy memory pressure; in practice an hour-long meeting is fine.
+- Background recording continues for as long as the OS permits. iOS may suspend a background app under heavy memory pressure; if that happens the audio captured so far is recovered on next launch.
+- Keep the app in the foreground while it transcribes and writes the brief (the screen is kept awake automatically): iOS restricts Neural Engine work and Apple Intelligence requests for background apps.
